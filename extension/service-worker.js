@@ -484,6 +484,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       targetInfo: { targetId: String(tabId), type: "page", title: tab.title || "", url: tab.url || "", attached: tabToSession.has(tabId) },
     },
   });
+
+  // Re-inject 🔴 marker after page navigations (the old document is gone)
+  if (changeInfo.status === "complete" && tabToSession.has(tabId)) {
+    markTab(tabId);
+  }
 });
 
 // ── Boot ───────────────────────────────────────────────────────────────
