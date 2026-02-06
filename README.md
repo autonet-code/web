@@ -6,35 +6,30 @@ Works with the user's actual Chrome profile (cookies, sessions, logins already p
 
 ## Quick start
 
-### 1. Start the stack (3 processes, in order)
+### 1. Start the stack
 
 ```bash
-# Terminal 1 — relay server
-python C:/code/web/relay.py
-
-# Terminal 2 — Chrome with extension
-"C:\Program Files\Google\Chrome\Application\chrome.exe" \
-  --load-extension="C:\code\web\extension" \
-  --disable-session-crashed-bubble \
-  --hide-crash-restore-bubble \
-  --profile-directory=Default
-
-# Terminal 3 — HTTP API gateway
 python C:/code/web/browser.py
 ```
 
-Wait 2-3 seconds between each step. The extension auto-connects to the relay.
+That's it. `browser.py` auto-starts the relay server and launches Chrome with the extension if they aren't already running. You'll see logs as each component comes up:
+
+```
+Starting relay server...
+Relay server ready on port 9222
+Launching Chrome: C:\Program Files\Google\Chrome\Application\chrome.exe
+Waiting for extension to connect...
+Extension connected
+Browser API ready on http://127.0.0.1:9223
+```
+
+If the relay or Chrome are already running, it skips those steps and connects directly.
 
 ### 2. Verify everything is up
 
 ```python
 import requests
 
-# Relay up + extension connected?
-r = requests.get("http://127.0.0.1:9222/json/version")
-assert r.json()["extensionConnected"] == True
-
-# API gateway up + connected to relay?
 r = requests.get("http://127.0.0.1:9223/status")
 assert r.json()["connected"] == True
 ```
@@ -278,8 +273,8 @@ Your agent (any model, any framework, any working directory)
   |
   |  HTTP requests to localhost:9223
   v
-browser.py (:9223)      Stateful HTTP API gateway
-  |                      Holds persistent WebSocket to relay
+browser.py (:9223)      Single entry point — auto-starts relay + Chrome
+  |                      Stateful HTTP API gateway
   |  WebSocket           Manages current session/target
   v
 relay.py (:9222)         Stateless CDP message router
@@ -306,9 +301,9 @@ WebSocket CDP clients need to manage connection state, message IDs, and session 
 ## File inventory
 
 ```
-browser.py           HTTP API gateway (port 9223) — the only thing agents talk to
-relay.py             CDP relay server (port 9222) — start it and forget about it
-chrome_cdp.py        Programmatic launcher (starts relay, waits for extension)
+browser.py           Single entry point — auto-starts relay + Chrome, serves HTTP API (:9223)
+relay.py             CDP relay server (port 9222) — started automatically by browser.py
+chrome_cdp.py        Standalone programmatic launcher (optional, for custom integrations)
 extension/
   manifest.json      MV3 manifest (permissions: debugger, tabs)
   service-worker.js  CDP command handler via chrome.debugger
@@ -318,5 +313,5 @@ extension/
 apps/
   README.md          App model schema and conventions
   chatgpt.com.json   ChatGPT DOM model (partial — selectors verified)
-  mail.google.com.json  Gmail DOM model (skeleton — not yet verified)
+  mail.google.com.json  Gmail DOM model (partial — selectors verified)
 ```
