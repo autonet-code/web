@@ -742,6 +742,28 @@ async def main():
     client = BrowserClient()
     await client.connect()
 
+    # Clean orphaned 🔴 markers from any previous session
+    try:
+        resp = await client.cdp("Target.getTargets", session_id=False)
+        targets = resp.get("result", {}).get("targetInfos", [])
+        marker = "\U0001f534 "
+        orphaned = [t for t in targets if t.get("type") == "page" and t.get("title", "").startswith(marker)]
+        for t in orphaned:
+            tid = t["targetId"]
+            try:
+                r = await client.cdp("Target.attachToTarget", {"targetId": tid, "flatten": True}, session_id=False)
+                sid = r.get("result", {}).get("sessionId")
+                if sid:
+                    await client.cdp("Runtime.evaluate", {
+                        "expression": '(function() { var M = "\\uD83D\\uDD34 "; if (window.__agentMarkerObserver) { window.__agentMarkerObserver.disconnect(); delete window.__agentMarkerObserver; } if (document.title.startsWith(M)) document.title = document.title.slice(M.length); })()',
+                    }, session_id=sid)
+                    await client.cdp("Target.detachFromTarget", {"sessionId": sid}, session_id=False)
+                    log.info("Cleaned orphaned marker from tab %s (%s)", tid, t.get("title", "")[:60])
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     app = build_app(client)
     runner = web.AppRunner(app)
     await runner.setup()
