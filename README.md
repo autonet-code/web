@@ -91,7 +91,8 @@ print(r.json()["path"])  # /tmp/screenshot.png
 |---|---|---|---|
 | `/eval` | POST | `{js: "..."}` or `{expression: "..."}` | `{value, type}` |
 | `/click` | POST | `{selector: "..."}` | `{value: "clicked"}` or `{value: "NOT_FOUND: ..."}` |
-| `/type` | POST | `{selector, text, submit?}` | `{value: "typed", submit?}` |
+| `/type` | POST | `{selector, text, clear?, submit?}` | `{value: "typed", method, submit?}` |
+| `/wait` | POST | `{selector, timeout?, visible?}` | `{found, elapsed_ms, tag?, text?}` |
 | `/text` | GET | — | `{value: "page text..."}` |
 | `/url` | GET | — | `{value: "https://..."}` |
 | `/title` | GET | — | `{value: "Page Title"}` |

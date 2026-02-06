@@ -253,6 +253,42 @@ class BrowserClient:
 def build_app(client: BrowserClient):
     app = web.Application()
 
+    MARKER_JS = """(function() {
+        var M = "\\uD83D\\uDD34 ";
+        if (!document.title.startsWith(M)) document.title = M + document.title;
+        if (!window.__agentMarkerObserver) {
+            var titleEl = document.querySelector('title');
+            if (titleEl) {
+                window.__agentMarkerObserver = new MutationObserver(function() {
+                    if (!document.title.startsWith(M)) document.title = M + document.title;
+                });
+                window.__agentMarkerObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+            }
+        }
+    })()"""
+
+    async def inject_marker():
+        """Inject 🔴 tab marker. Best-effort, ignores errors."""
+        if client.session_id:
+            try:
+                await client.evaluate(MARKER_JS)
+            except Exception:
+                pass
+
+    async def _inject_marker_after_load():
+        """Wait for page to reach readyState=complete, then inject marker."""
+        try:
+            for _ in range(30):
+                await asyncio.sleep(1)
+                if not client.session_id:
+                    return
+                r = await client.evaluate("document.readyState")
+                if r.get("value") in ("complete", "interactive"):
+                    break
+            await inject_marker()
+        except Exception:
+            pass
+
     async def handle_status(request):
         """GET /status — connection status."""
         return web.json_response({
@@ -292,6 +328,8 @@ def build_app(client: BrowserClient):
             sid = resp.get("result", {}).get("sessionId")
             client.session_id = sid
             client.target_id = target_id
+            # Wait briefly for page load, then inject marker
+            asyncio.ensure_future(_inject_marker_after_load())
             return web.json_response({"target_id": target_id, "session_id": sid, "url": url})
         else:
             # Navigate existing tab
@@ -311,6 +349,7 @@ def build_app(client: BrowserClient):
         if sid:
             client.session_id = sid
             client.target_id = target_id
+            await inject_marker()
         return web.json_response({"session_id": sid, "target_id": target_id})
 
     async def handle_eval(request):
@@ -337,29 +376,65 @@ def build_app(client: BrowserClient):
         return web.json_response(result)
 
     async def handle_type(request):
-        """POST /type {"selector": "...", "text": "..."} — type text into an element."""
+        """POST /type {"selector": "...", "text": "...", "clear?": true, "submit?": true}
+        Type text into an element. Works with plain inputs, React/Vue controlled
+        components, and contenteditable elements."""
         body = await request.json()
         selector = body["selector"]
         text = body["text"]
         submit = body.get("submit", False)
+        clear = body.get("clear", True)  # clear existing value by default
         js = f"""
             (function() {{
                 var el = document.querySelector({json.dumps(selector)});
-                if (!el) return 'NOT_FOUND: ' + {json.dumps(selector)};
+                if (!el) return JSON.stringify({{value: 'NOT_FOUND', selector: {json.dumps(selector)}}});
+                el.scrollIntoView({{block: 'center'}});
                 el.focus();
-                if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {{
-                    el.value = {json.dumps(text)};
+                el.dispatchEvent(new Event('focus', {{bubbles: true}}));
+
+                var tag = el.tagName;
+                if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {{
+                    // Use nativeInputValueSetter to bypass React's internal value tracking
+                    var proto = tag === 'TEXTAREA'
+                        ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+                        : Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                    var newVal = {json.dumps(clear)} ? {json.dumps(text)} : (el.value + {json.dumps(text)});
+                    if (proto && proto.set) {{
+                        proto.set.call(el, newVal);
+                    }} else {{
+                        el.value = newVal;
+                    }}
+                    // Fire the full event sequence React/Vue/Angular listen for
                     el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    return JSON.stringify({{value: 'typed', method: 'nativeSetter'}});
+
                 }} else if (el.contentEditable === 'true' || el.getAttribute('contenteditable') !== null) {{
-                    el.innerHTML = '<p>' + {json.dumps(text)} + '</p>';
-                    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    // contenteditable — used by ChatGPT, Notion, etc.
+                    if ({json.dumps(clear)}) {{
+                        el.innerHTML = '';
+                    }}
+                    // Use insertText command which triggers all framework event handlers
+                    document.execCommand('insertText', false, {json.dumps(text)});
+                    // Fallback if execCommand didn't work (deprecated in some browsers)
+                    if (!el.textContent.includes({json.dumps(text[:20] if len(text) > 20 else text)})) {{
+                        el.innerHTML += '<p>' + {json.dumps(text)} + '</p>';
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    }}
+                    return JSON.stringify({{value: 'typed', method: 'contentEditable'}});
                 }} else {{
-                    return 'NOT_EDITABLE';
+                    return JSON.stringify({{value: 'NOT_EDITABLE', tag: tag}});
                 }}
-                return 'typed';
             }})()
         """
         result = await client.evaluate(js)
+        # Parse the JSON string result
+        val = result.get("value")
+        if isinstance(val, str):
+            try:
+                result = json.loads(val)
+            except json.JSONDecodeError:
+                pass
 
         if submit and result.get("value") == "typed":
             await asyncio.sleep(0.3)
@@ -369,6 +444,14 @@ def build_app(client: BrowserClient):
                         || document.querySelector('button[type="submit"]')
                         || document.querySelector('form button:last-of-type');
                     if (btn && !btn.disabled) { btn.click(); return 'submitted'; }
+                    // Try pressing Enter on the focused element as fallback
+                    var active = document.activeElement;
+                    if (active) {
+                        active.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true}));
+                        active.dispatchEvent(new KeyboardEvent('keypress', {key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true}));
+                        active.dispatchEvent(new KeyboardEvent('keyup', {key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true}));
+                        return 'submitted_enter';
+                    }
                     return 'no submit button';
                 })()
             """
@@ -579,6 +662,57 @@ def build_app(client: BrowserClient):
                 pass
         return web.json_response(result)
 
+    async def handle_wait(request):
+        """POST /wait {"selector": "...", "timeout": 5000, "visible?": true}
+        Wait for a CSS selector to appear in the DOM. Polls every 200ms."""
+        if not client.session_id:
+            return web.json_response({"error": "No session attached"}, status=400)
+        body = await request.json()
+        selector = body["selector"]
+        timeout_ms = body.get("timeout", 5000)
+        check_visible = body.get("visible", False)
+        interval = 0.2  # poll every 200ms
+        elapsed = 0.0
+        timeout_s = timeout_ms / 1000.0
+
+        while elapsed < timeout_s:
+            if check_visible:
+                js = f"""(function() {{
+                    var el = document.querySelector({json.dumps(selector)});
+                    if (!el) return JSON.stringify({{found: false}});
+                    var r = el.getBoundingClientRect();
+                    var vis = r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+                    return JSON.stringify({{found: true, visible: vis, tag: el.tagName, text: (el.textContent || '').trim().substring(0, 200)}});
+                }})()"""
+            else:
+                js = f"""(function() {{
+                    var el = document.querySelector({json.dumps(selector)});
+                    if (!el) return JSON.stringify({{found: false}});
+                    return JSON.stringify({{found: true, tag: el.tagName, text: (el.textContent || '').trim().substring(0, 200)}});
+                }})()"""
+            result = await client.evaluate(js)
+            val = result.get("value")
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    if parsed.get("found"):
+                        if check_visible and not parsed.get("visible"):
+                            pass  # found but not visible yet, keep waiting
+                        else:
+                            parsed["elapsed_ms"] = int(elapsed * 1000)
+                            return web.json_response(parsed)
+                except json.JSONDecodeError:
+                    pass
+            await asyncio.sleep(interval)
+            elapsed += interval
+
+        return web.json_response({
+            "found": False,
+            "timeout": True,
+            "elapsed_ms": int(elapsed * 1000),
+            "selector": selector,
+        })
+
     # Routes
     app.router.add_get("/status", handle_status)
     app.router.add_get("/tabs", handle_tabs)
@@ -597,6 +731,7 @@ def build_app(client: BrowserClient):
     app.router.add_post("/close", handle_close)
     app.router.add_post("/observe", handle_observe)
     app.router.add_get("/events", handle_events)
+    app.router.add_post("/wait", handle_wait)
 
     return app
 
@@ -614,7 +749,7 @@ async def main():
     await site.start()
 
     log.info("Browser API ready on http://127.0.0.1:%d", API_PORT)
-    log.info("Endpoints: /status /tabs /navigate /attach /detach /eval /click /type /screenshot /text /url /title /cdp /close /observe /events")
+    log.info("Endpoints: /status /tabs /navigate /attach /detach /eval /click /type /wait /screenshot /text /url /title /cdp /close /observe /events")
 
     # Keep running
     while True:
