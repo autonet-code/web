@@ -3,7 +3,7 @@
   "name": "Gmail",
   "url_patterns": ["https://mail.google.com/*"],
   "updated": "2026-02-06",
-  "status": "skeleton",
+  "status": "partial",
 
   "selectors": {
     "inbox_row": ".zA",
@@ -12,7 +12,9 @@
     "message_body": ".a3s.aiL",
     "search_input": "input[aria-label=\"Search mail\"]",
     "sidebar": "[role=\"navigation\"]",
-    "inbox_link": "a[href*=\"#inbox\"]"
+    "sidebar_links": "[role=\"navigation\"] a",
+    "inbox_link": "a[href*=\"#inbox\"]",
+    "unread_row": ".zE"
   },
 
   "actions": {
@@ -35,28 +37,41 @@
 
   "extractions": {
     "inbox_list": {
-      "description": "List of inbox emails",
+      "description": "List of inbox emails (first ~50 visible rows due to virtualization)",
       "container": ".zA",
       "fields": {
-        "sender": ".yW span[email]",
+        "sender_name": ".yW span[email] @name",
+        "sender_email": ".yW span[email] @email",
         "subject": ".y6 span:first-child",
         "snippet": ".y2",
         "date": ".xW span",
-        "unread": {"test": ".zE", "meaning": "has class zE = unread"}
-      }
+        "unread": {"test": ".zE", "meaning": "row has class zE = unread"}
+      },
+      "js": "(function() { var rows = document.querySelectorAll('.zA'); var items = []; for (var i = 0; i < rows.length; i++) { var row = rows[i]; var s = row.querySelector('.yW span[email]'); items.push({ sender_name: s ? s.getAttribute('name') || s.textContent.trim() : '', sender_email: s ? s.getAttribute('email') || '' : '', subject: (row.querySelector('.y6 span:first-child') || {}).textContent || '', snippet: (row.querySelector('.y2') || {}).textContent || '', date: (row.querySelector('.xW span') || {}).textContent || '', unread: row.classList.contains('zE') }); } return JSON.stringify(items); })()"
+    },
+    "sidebar_stats": {
+      "description": "Get folder names and unread counts from sidebar",
+      "js": "(function() { var items = []; document.querySelectorAll('[role=\"navigation\"] a').forEach(function(a) { var label = a.getAttribute('aria-label') || ''; if (label) { var m = label.match(/^(.+?)\\s+(\\d+)\\s+unread/); if (m) items.push({folder: m[1], unread: parseInt(m[2])}); else items.push({folder: label.replace(/ has menu$/, '').replace(/ collapsed$/, ''), unread: 0}); } }); return JSON.stringify(items); })()"
     },
     "email_body": {
-      "description": "Get the body of the currently open email",
+      "description": "Get the body of the currently open email (only works when viewing a single email)",
       "js": "(function() { var body = document.querySelector('.a3s.aiL'); return body ? body.textContent.trim() : ''; })()"
+    },
+    "inbox_unread_count": {
+      "description": "Get total unread count from page title",
+      "js": "(function() { var m = document.title.match(/\\((\\d[\\d,]*)\\)/); return m ? parseInt(m[1].replace(/,/g, '')) : 0; })()"
     }
   },
 
   "notes": [
-    "STATUS: SKELETON — selectors are best-guesses from known Gmail DOM patterns, NOT verified against live DOM. Verify before relying on them.",
-    "Gmail heavily virtualizes the inbox — only ~50 rows exist in DOM at once.",
-    "Class names are obfuscated and change across builds. The selectors here (.zA, .yW, .y6, etc.) are long-lived but not guaranteed.",
+    "VERIFIED 2026-02-06: inbox_row (.zA), compose_button (.T-I.T-I-KE), search_input (aria-label), sidebar (role=navigation) all confirmed working.",
+    "VERIFIED: .yW span[email] has both 'name' and 'email' attributes — use getAttribute('name') and getAttribute('email') for structured sender data.",
+    "VERIFIED: Exactly 50 .zA rows in DOM at once — Gmail virtualizes beyond that.",
+    "NOT YET VERIFIED: .hP (message subject in open email view), .a3s.aiL (message body in open email view) — these only appear when viewing a single email, not in inbox list view.",
+    "Sidebar aria-labels contain unread counts in format 'Inbox 13267 unread'. Parse with regex for stats.",
+    "Class names are obfuscated and may change across builds. The selectors here (.zA, .yW, .y6, etc.) have been long-lived but are not guaranteed stable.",
     "Use aria-label attributes as fallback selectors — more stable than class names.",
-    "Gmail uses iframes for some views. The main content is in the top-level document, not inside iframes.",
-    "For reliable email reading, consider using the Gmail API via fetch() with the user's existing session cookies."
+    "Unread count is also in page title: 'Inbox (13,267) - user@gmail.com - Gmail'.",
+    "For reading email bodies beyond the visible 50, consider using Gmail's own APIs via fetch() with the user's existing session."
   ]
 }
