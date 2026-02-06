@@ -82,6 +82,7 @@ print(r.json()["path"])  # /tmp/screenshot.png
 | `/tabs` | GET | — | `[{id, title, url}, ...]` |
 | `/navigate` | POST | `{url, new_tab?}` | `{target_id, session_id, url}` |
 | `/attach` | POST | `{target_id}` | `{session_id, target_id}` |
+| `/detach` | POST | — | `{detached, session_id}` |
 | `/close` | POST | `{target_id?}` | `{success}` |
 
 ### Page interaction

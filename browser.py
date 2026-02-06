@@ -416,6 +416,33 @@ def build_app(client: BrowserClient):
         resp = await client.cdp(method, params, session_id=sid)
         return web.json_response(resp)
 
+    async def handle_detach(request):
+        """POST /detach — detach debugger from current tab (keeps tab open)."""
+        if not client.session_id:
+            return web.json_response({"error": "No session attached"}, status=400)
+        sid = client.session_id
+        tid = client.target_id
+        # Remove 🔴 marker while we still have a live session
+        try:
+            await client.evaluate("""(function() {
+                var M = "\\uD83D\\uDD34 ";
+                if (window.__agentMarkerObserver) {
+                    window.__agentMarkerObserver.disconnect();
+                    delete window.__agentMarkerObserver;
+                }
+                if (document.title.startsWith(M)) document.title = document.title.slice(M.length);
+            })()""")
+        except Exception:
+            pass  # best-effort
+        resp = await client.cdp(
+            "Target.detachFromTarget",
+            {"sessionId": sid},
+            session_id=False,
+        )
+        client.session_id = None
+        client.target_id = None
+        return web.json_response({"detached": tid, "session_id": sid})
+
     async def handle_close(request):
         """POST /close {"target_id": "..."} — close a tab."""
         body = await request.json()
@@ -566,6 +593,7 @@ def build_app(client: BrowserClient):
     app.router.add_get("/url", handle_url)
     app.router.add_get("/title", handle_title)
     app.router.add_post("/cdp", handle_cdp_raw)
+    app.router.add_post("/detach", handle_detach)
     app.router.add_post("/close", handle_close)
     app.router.add_post("/observe", handle_observe)
     app.router.add_get("/events", handle_events)
@@ -586,7 +614,7 @@ async def main():
     await site.start()
 
     log.info("Browser API ready on http://127.0.0.1:%d", API_PORT)
-    log.info("Endpoints: /status /tabs /navigate /attach /eval /click /type /screenshot /text /url /title /cdp /close /observe /events")
+    log.info("Endpoints: /status /tabs /navigate /attach /detach /eval /click /type /screenshot /text /url /title /cdp /close /observe /events")
 
     # Keep running
     while True:
