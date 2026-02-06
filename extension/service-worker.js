@@ -21,6 +21,8 @@ const tabToSession = new Map();
 
 let autoAttach = false;
 
+const TAB_MARKER = "\uD83D\uDD34 "; // 🔴 prefix for agent-controlled tabs
+
 // Methods that are "virtual" — handled at browser level, not by chrome.debugger
 const VIRTUAL_SESSION_METHODS = new Set([
   "Target.setAutoAttach",
@@ -220,6 +222,9 @@ async function handleBrowserCommand(id, method, params) {
       sessionToTab.set(sid, tabId);
       tabToSession.set(tabId, sid);
 
+      // Mark the tab title with 🔴
+      markTab(tabId);
+
       send({ type: "cdp_response", id, result: { sessionId: sid } });
 
       // Notify client of attach
@@ -245,6 +250,8 @@ async function handleBrowserCommand(id, method, params) {
       const sid = params.sessionId;
       const tabId = sessionToTab.get(sid);
       if (tabId) {
+        // Remove 🔴 marker before detaching
+        await unmarkTab(tabId);
         try { await chrome.debugger.detach({ tabId }); } catch (_) {}
         sessionToTab.delete(sid);
         tabToSession.delete(tabId);
@@ -366,6 +373,47 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
+// ── Tab title marker ─────────────────────────────────────────────────
+// Marks agent-controlled tabs with a 🔴 prefix. Uses a MutationObserver
+// so SPAs that change document.title don't lose the marker.
+
+async function markTab(tabId) {
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression: `(function() {
+        var M = ${JSON.stringify(TAB_MARKER)};
+        if (!document.title.startsWith(M)) document.title = M + document.title;
+        if (!window.__agentMarkerObserver) {
+          var titleEl = document.querySelector('title');
+          if (titleEl) {
+            window.__agentMarkerObserver = new MutationObserver(function() {
+              if (!document.title.startsWith(M)) document.title = M + document.title;
+            });
+            window.__agentMarkerObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+          }
+        }
+      })()`,
+    });
+  } catch (e) {
+    console.warn("[AgentRelay] markTab failed:", e.message);
+  }
+}
+
+async function unmarkTab(tabId) {
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression: `(function() {
+        var M = ${JSON.stringify(TAB_MARKER)};
+        if (window.__agentMarkerObserver) {
+          window.__agentMarkerObserver.disconnect();
+          delete window.__agentMarkerObserver;
+        }
+        if (document.title.startsWith(M)) document.title = document.title.slice(M.length);
+      })()`,
+    });
+  } catch (_) {} // detach may race — ignore errors
+}
+
 // ── Auto-attach helper ────────────────────────────────────────────────
 
 async function autoAttachTab(tabId) {
@@ -375,6 +423,9 @@ async function autoAttachTab(tabId) {
   await chrome.debugger.attach({ tabId }, "1.3");
   sessionToTab.set(sid, tabId);
   tabToSession.set(tabId, sid);
+
+  // Mark the tab title with 🔴
+  markTab(tabId);
 
   let tab;
   try { tab = await chrome.tabs.get(tabId); } catch (_) { tab = {}; }
