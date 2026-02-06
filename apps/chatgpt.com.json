@@ -1,0 +1,58 @@
+{
+  "domain": "chatgpt.com",
+  "name": "ChatGPT",
+  "url_patterns": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
+  "updated": "2026-02-06",
+  "status": "partial",
+
+  "selectors": {
+    "prompt_input": "#prompt-textarea",
+    "send_button": "button[data-testid=\"send-button\"]",
+    "stop_button": "button[data-testid=\"stop-button\"]",
+    "assistant_messages": "[data-message-author-role=\"assistant\"]",
+    "user_messages": "[data-message-author-role=\"user\"]",
+    "markdown_content": ".markdown",
+    "conversation_list": "nav ol",
+    "new_chat_button": "nav a[href=\"/\"]"
+  },
+
+  "actions": {
+    "send_message": {
+      "description": "Type a message and send it",
+      "steps": [
+        {"type": {"selector": "#prompt-textarea", "text": "$message"}},
+        {"wait_ms": 300},
+        {"click": "button[data-testid=\"send-button\"]"}
+      ]
+    },
+    "wait_for_response": {
+      "description": "Wait until assistant finishes streaming",
+      "steps": [
+        {"eval": "poll until !document.querySelector('button[data-testid=\"stop-button\"]') and assistant message count >= $expected_count"}
+      ]
+    }
+  },
+
+  "extractions": {
+    "last_response": {
+      "description": "Get the latest assistant response text",
+      "js": "(function() { var mds = document.querySelectorAll('.markdown'); if (mds.length === 0) return ''; return mds[mds.length - 1].textContent.trim(); })()"
+    },
+    "all_responses": {
+      "description": "Get all assistant response texts",
+      "js": "(function() { var mds = document.querySelectorAll('.markdown'); var texts = []; for (var i = 0; i < mds.length; i++) texts.push(mds[i].textContent.trim()); return JSON.stringify(texts); })()"
+    },
+    "conversation_title": {
+      "description": "Get current conversation title from the page",
+      "js": "document.title.replace(' | ChatGPT', '').trim()"
+    }
+  },
+
+  "notes": [
+    "VERIFIED: textContent works on .markdown elements even in background tabs. innerText returns empty.",
+    "ChatGPT virtualizes off-screen messages at the React component level — DOM elements exist but their content is removed. scrollIntoView does not fix this.",
+    "WORKAROUND for virtualized content: Use the backend API. Fetch auth token from /api/auth/session, then GET /backend-api/conversation/{id} with Bearer token. Returns full conversation JSON with all message content.",
+    "The prompt textarea is contenteditable, not a standard input. /type handles this via innerHTML injection.",
+    "data-message-id attribute on message elements contains the message UUID."
+  ]
+}

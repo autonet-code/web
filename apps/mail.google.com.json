@@ -1,0 +1,62 @@
+{
+  "domain": "mail.google.com",
+  "name": "Gmail",
+  "url_patterns": ["https://mail.google.com/*"],
+  "updated": "2026-02-06",
+  "status": "skeleton",
+
+  "selectors": {
+    "inbox_row": ".zA",
+    "compose_button": ".T-I.T-I-KE",
+    "message_subject": ".hP",
+    "message_body": ".a3s.aiL",
+    "search_input": "input[aria-label=\"Search mail\"]",
+    "sidebar": "[role=\"navigation\"]",
+    "inbox_link": "a[href*=\"#inbox\"]"
+  },
+
+  "actions": {
+    "compose": {
+      "description": "Open compose window",
+      "steps": [
+        {"click": ".T-I.T-I-KE"},
+        {"wait": ".AD"}
+      ]
+    },
+    "search": {
+      "description": "Search for emails",
+      "steps": [
+        {"click": "input[aria-label=\"Search mail\"]"},
+        {"type": {"selector": "input[aria-label=\"Search mail\"]", "text": "$query"}},
+        {"eval": "document.querySelector('input[aria-label=\"Search mail\"]').closest('form').submit()"}
+      ]
+    }
+  },
+
+  "extractions": {
+    "inbox_list": {
+      "description": "List of inbox emails",
+      "container": ".zA",
+      "fields": {
+        "sender": ".yW span[email]",
+        "subject": ".y6 span:first-child",
+        "snippet": ".y2",
+        "date": ".xW span",
+        "unread": {"test": ".zE", "meaning": "has class zE = unread"}
+      }
+    },
+    "email_body": {
+      "description": "Get the body of the currently open email",
+      "js": "(function() { var body = document.querySelector('.a3s.aiL'); return body ? body.textContent.trim() : ''; })()"
+    }
+  },
+
+  "notes": [
+    "STATUS: SKELETON — selectors are best-guesses from known Gmail DOM patterns, NOT verified against live DOM. Verify before relying on them.",
+    "Gmail heavily virtualizes the inbox — only ~50 rows exist in DOM at once.",
+    "Class names are obfuscated and change across builds. The selectors here (.zA, .yW, .y6, etc.) are long-lived but not guaranteed.",
+    "Use aria-label attributes as fallback selectors — more stable than class names.",
+    "Gmail uses iframes for some views. The main content is in the top-level document, not inside iframes.",
+    "For reliable email reading, consider using the Gmail API via fetch() with the user's existing session cookies."
+  ]
+}

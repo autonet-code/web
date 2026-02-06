@@ -238,6 +238,39 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ```
 
+## App models
+
+The `apps/` directory contains DOM models for web applications — selectors, interaction patterns, and data extraction recipes that agents have learned about specific sites. This is a progressive knowledge base: models start as skeletons and get refined as agents interact with sites against the live DOM.
+
+```
+apps/
+  chatgpt.com.json      status: partial   (selectors verified against live DOM)
+  mail.google.com.json   status: skeleton  (best-guess selectors, not yet verified)
+```
+
+### Using app models
+
+Before interacting with a site, check for an existing model:
+
+```python
+import json, os
+
+domain = "chatgpt.com"
+model_path = f"C:/code/web/apps/{domain}.json"
+
+if os.path.exists(model_path):
+    with open(model_path) as f:
+        model = json.load(f)
+    # Use model["selectors"], model["actions"], model["extractions"]
+else:
+    # No model — inspect the DOM, build one, save it
+    pass
+```
+
+### Building and maintaining models
+
+Agents should create and update models organically as they work. If a selector fails (site updated its frontend), re-inspect the DOM and update the model file. See `apps/README.md` for the full schema, status levels, and conventions.
+
 ## Architecture
 
 ```
@@ -282,4 +315,8 @@ extension/
   keep-alive.js      Content script preventing MV3 service worker suspension
   popup.html         Extension popup UI
   popup.js           Popup status display
+apps/
+  README.md          App model schema and conventions
+  chatgpt.com.json   ChatGPT DOM model (partial — selectors verified)
+  mail.google.com.json  Gmail DOM model (skeleton — not yet verified)
 ```
