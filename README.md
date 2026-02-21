@@ -1,78 +1,103 @@
 # Agent CDP Relay
 
-HTTP API for controlling the user's real Chrome browser. Navigate pages, read content, click elements, fill forms, take screenshots, run JavaScript — all via `requests.get/post` to `localhost:9223`.
+Control your real Chrome browser over HTTP. Navigate pages, click elements, fill forms, take screenshots, run JavaScript — all via simple `POST`/`GET` requests to `localhost:9223`.
 
-Works with the user's actual Chrome profile (cookies, sessions, logins already present). No `--remote-debugging-port` needed.
+Uses your actual Chrome profile with all your cookies, sessions, and logins. No `--remote-debugging-port` needed.
 
-## Quick start
+## How it works
 
-### 1. Start the stack
-
-```bash
-python C:/code/web/browser.py
+```
+Your agent (any language, any framework)
+  |
+  |  HTTP requests to localhost:9223
+  v
+browser.py (:9223)       HTTP API gateway — auto-starts everything
+  |
+  |  WebSocket
+  v
+relay.py (:9222)          CDP message router
+  |
+  |  WebSocket
+  v
+Chrome extension          Translates CDP to chrome.debugger API
+  |
+  |  chrome.debugger
+  v
+Chrome                    Your real browser, real profile, real cookies
 ```
 
-That's it. `browser.py` auto-starts the relay server and launches Chrome with the extension if they aren't already running. You'll see logs as each component comes up:
+Chrome blocks `--remote-debugging-port` on non-temporary profiles. This project works around that by using a Chrome extension that calls `chrome.debugger` internally, bridged to a standard CDP endpoint through a local relay server. `browser.py` wraps the whole thing in a clean HTTP API so any agent that can make HTTP calls can drive the browser.
+
+## Setup
+
+### Requirements
+
+- Python 3.8+
+- `aiohttp` and `requests` (`pip install aiohttp requests`)
+- Chrome (Windows, macOS, or Linux)
+
+### Install
+
+```bash
+git clone https://github.com/autonet-code/web.git
+cd web
+pip install aiohttp requests
+```
+
+### Load the Chrome extension
+
+1. Open `chrome://extensions` in Chrome
+2. Enable **Developer mode** (toggle in top right)
+3. Click **Load unpacked** and select the `extension/` folder
+4. The extension popup should show "Agent CDP Relay"
+
+### Start the stack
+
+```bash
+python browser.py
+```
+
+This auto-starts the relay server and connects to Chrome. Output:
 
 ```
 Starting relay server...
 Relay server ready on port 9222
-Launching Chrome: C:\Program Files\Google\Chrome\Application\chrome.exe
-Waiting for extension to connect...
 Extension connected
 Browser API ready on http://127.0.0.1:9223
 ```
 
-If the relay or Chrome are already running, it skips those steps and connects directly.
+If Chrome is already running with the extension loaded, it connects directly. If not, it launches Chrome with the extension.
 
-### 2. Verify everything is up
+## Quick start
 
 ```python
 import requests
 
-r = requests.get("http://127.0.0.1:9223/status")
-assert r.json()["connected"] == True
-```
-
-### 3. Browse
-
-```python
-import requests, json
-
 API = "http://127.0.0.1:9223"
 
-# Open a page (auto-attaches to the new tab)
+# Open a page (creates a new tab and auto-attaches)
 requests.post(f"{API}/navigate", json={"url": "https://example.com"})
 
 # Read the title
-r = requests.get(f"{API}/title")
-print(r.json()["value"])  # "Example Domain"
-
-# Run JavaScript
-r = requests.post(f"{API}/eval", json={"js": "document.querySelectorAll('a').length"})
-print(r.json()["value"])  # 1
+requests.get(f"{API}/title").json()["value"]  # "Example Domain"
 
 # Click a link
 requests.post(f"{API}/click", json={"selector": "a"})
 
-# Take a screenshot (saves to temp file, returns path)
-r = requests.get(f"{API}/screenshot/file")
-print(r.json()["path"])  # /tmp/screenshot.png
+# Type into an input (works with React, Vue, etc.)
+requests.post(f"{API}/type", json={"selector": "input", "text": "hello"})
+
+# Run any JavaScript
+requests.post(f"{API}/eval", json={"js": "document.title"})
+
+# Take a screenshot
+requests.get(f"{API}/screenshot/file").json()["path"]  # /tmp/screenshot.png
+
+# Detach when done (removes debugger, keeps tab open)
+requests.post(f"{API}/detach")
 ```
 
-## Required workflow
-
-**You must attach to a tab before interacting with it.** Without a session, all endpoints return `{"error": "No session attached"}`.
-
-```
-1. Find or create a tab     GET /tabs  or  POST /navigate
-2. Attach (if existing tab)  POST /attach {"target_id": "..."}
-3. Interact                  POST /eval, /click, /type, GET /text, etc.
-```
-
-`POST /navigate` auto-attaches. Existing tabs need explicit `POST /attach`.
-
-## Full API reference
+## API reference
 
 ### Connection & tabs
 
@@ -87,233 +112,136 @@ print(r.json()["path"])  # /tmp/screenshot.png
 
 ### Page interaction
 
-| Endpoint | Method | Body / Query | Returns |
+| Endpoint | Method | Body | Returns |
 |---|---|---|---|
-| `/eval` | POST | `{js: "..."}` or `{expression: "..."}` | `{value, type}` |
-| `/click` | POST | `{selector: "..."}` | `{value: "clicked"}` or `{value: "NOT_FOUND: ..."}` |
-| `/type` | POST | `{selector, text, clear?, submit?}` | `{value: "typed", method, submit?}` |
+| `/eval` | POST | `{js}` | `{value, type}` |
+| `/click` | POST | `{selector}` | `{value: "clicked"}` |
+| `/type` | POST | `{selector, text, clear?, submit?}` | `{value: "typed", method}` |
 | `/wait` | POST | `{selector, timeout?, visible?}` | `{found, elapsed_ms, tag?, text?}` |
 | `/text` | GET | — | `{value: "page text..."}` |
 | `/url` | GET | — | `{value: "https://..."}` |
 | `/title` | GET | — | `{value: "Page Title"}` |
-| `/screenshot` | GET | `?format=file` optional | `{path}` or `{data_length, data}` |
-| `/screenshot/file` | GET | — | `{path: "/tmp/screenshot.png"}` |
+| `/screenshot` | GET | `?format=file` | `{path}` or `{data_length, data}` |
+| `/screenshot/file` | GET | — | `{path}` |
 
 ### DOM observation
 
 | Endpoint | Method | Returns |
 |---|---|---|
 | `/observe` | POST | `{value: "observer_started"}` |
-| `/events` | GET | `{active, count, events: [{type, action, ...}]}` |
+| `/events` | GET | `{active, count, events: [...]}` |
 
-Tracks: dialogs, modals, toasts, overlays, forms, iframes, images, canvas, video/audio, SVG.
+Injects a MutationObserver that tracks dialogs, modals, toasts, forms, iframes, images, canvas, video/audio, and other dynamic DOM changes.
 
-### Raw CDP passthrough
+### Raw CDP
 
 | Endpoint | Method | Body |
 |---|---|---|
-| `/cdp` | POST | `{method: "Runtime.evaluate", params: {...}, session?: true}` |
+| `/cdp` | POST | `{method, params, session?}` |
 
-Full Chrome DevTools Protocol access. Use when convenience endpoints aren't enough.
+Full Chrome DevTools Protocol passthrough for anything the convenience endpoints don't cover.
 
-## Patterns
+## Required workflow
 
-### Wait for page load after navigation
+You must attach to a tab before interacting with it. Without an attached session, interaction endpoints return `{"error": "No session attached"}`.
 
-```python
-import time
-requests.post(f"{API}/navigate", json={"url": "https://example.com"})
-for _ in range(15):
-    time.sleep(1)
-    r = requests.post(f"{API}/eval", json={"js": "document.readyState"})
-    if r.json().get("value") == "complete":
-        break
+```
+1. GET /tabs                          → find an existing tab
+   or POST /navigate {"url": "..."}   → open a new tab (auto-attaches)
+2. POST /attach {"target_id": "..."}  → attach to existing tab
+3. POST /eval, /click, /type, etc.    → interact with the page
+4. POST /detach                       → release the tab when done
 ```
 
-### Read text from a page that might be in a background tab
+`/navigate` auto-attaches to the new tab. Existing tabs need an explicit `/attach`.
+
+Active tabs show a red dot (🔴) in their title so the user knows which tab is agent-controlled. The marker is automatically removed on `/detach` and cleaned up on startup if a previous session crashed.
+
+## `/type` — framework-compatible text input
+
+`/type` works with standard inputs, React/Vue/Angular controlled components, and contenteditable elements (ChatGPT, Notion, etc.):
+
+- **Standard inputs/textareas**: Uses `nativeInputValueSetter` to bypass React's internal value tracking, then fires `input` and `change` events
+- **Contenteditable**: Uses `document.execCommand('insertText')` which triggers all framework event handlers
+- **`clear`** (default `true`): Clears existing value before typing
+- **`submit`** (default `false`): After typing, clicks a submit button or simulates Enter
+
+## `/wait` — wait for elements
 
 ```python
-# innerText returns empty on background tabs (Chrome skips layout).
-# Always use textContent instead:
-r = requests.post(f"{API}/eval", json={
-    "js": "document.body.textContent.substring(0, 5000)"
-})
+# Wait up to 5 seconds for an element to appear
+r = requests.post(f"{API}/wait", json={"selector": ".results", "timeout": 5000})
+r.json()  # {"found": true, "elapsed_ms": 1200, "tag": "DIV", "text": "..."}
+
+# Wait for element to be visible (not just in DOM)
+requests.post(f"{API}/wait", json={"selector": ".modal", "visible": true, "timeout": 3000})
 ```
 
-**This is the most common mistake.** `innerText` requires Chrome to compute layout, which it skips for non-visible tabs. `textContent` reads the DOM tree directly and always works.
+## Tips
 
-Note: `GET /text` uses `innerText` internally, so prefer `/eval` with `textContent` when the tab might be in the background.
+### Use `textContent` instead of `innerText` for background tabs
+
+Chrome skips layout computation for non-visible tabs, so `innerText` returns empty. Always use `textContent`:
+
+```python
+r = requests.post(f"{API}/eval", json={"js": "document.body.textContent.substring(0, 5000)"})
+```
+
+`GET /text` uses `innerText` internally — prefer `/eval` with `textContent` when the tab might be in the background.
+
+### Use existing login sessions
+
+The browser runs your real Chrome profile. If you're logged into Gmail, GitHub, etc., those sessions are available:
+
+```python
+requests.post(f"{API}/navigate", json={"url": "https://github.com/notifications"})
+```
 
 ### Extract structured data
 
 ```python
-r = requests.post(f"{API}/eval", json={
-    "js": """(function() {
-        var items = [];
-        document.querySelectorAll('.result').forEach(function(el) {
-            items.push({
-                title: el.querySelector('h3').textContent.trim(),
-                url: el.querySelector('a').href
-            });
+r = requests.post(f"{API}/eval", json={"js": """(function() {
+    var items = [];
+    document.querySelectorAll('.item').forEach(function(el) {
+        items.push({
+            title: el.querySelector('h3').textContent.trim(),
+            url: el.querySelector('a').href
         });
-        return JSON.stringify(items);
-    })()"""
-})
+    });
+    return JSON.stringify(items);
+})()"""})
 data = json.loads(r.json()["value"])
-```
-
-### Wait for dynamic content (streaming responses, AJAX)
-
-```python
-for i in range(60):
-    time.sleep(2)
-    r = requests.post(f"{API}/eval", json={
-        "js": """(function() {
-            var count = document.querySelectorAll('.message').length;
-            var loading = !!document.querySelector('.spinner');
-            return JSON.stringify({count: count, loading: loading});
-        })()"""
-    })
-    state = json.loads(r.json().get("value", "{}"))
-    if not state.get("loading") and state.get("count", 0) >= expected:
-        break
-```
-
-### Type into a contenteditable field and submit
-
-```python
-# Works for standard inputs, textareas, and contenteditable divs
-r = requests.post(f"{API}/type", json={
-    "selector": "#prompt-textarea",
-    "text": "Hello, world!",
-    "submit": True
-})
-# submit: true clicks the first submit-like button it finds
-# If that doesn't work for your site, click explicitly:
-requests.post(f"{API}/click", json={"selector": "#send-button"})
-```
-
-### Use the user's existing login sessions
-
-The browser runs the user's real Chrome profile. If they're logged into Gmail, GitHub, etc., those sessions are available. Just navigate to the page — no login needed.
-
-```python
-# This works if the user is already logged into GitHub:
-requests.post(f"{API}/navigate", json={"url": "https://github.com/notifications"})
-```
-
-## Pitfalls
-
-### DOM virtualization in SPAs
-
-Modern apps (ChatGPT, Gmail, Slack, etc.) use React/Vue-level virtualization: off-screen elements have their content removed from the DOM entirely. Scrolling to an element and reading `textContent` may still return empty because the framework hasn't re-rendered the component.
-
-**Workarounds:**
-- Use the site's own API via `fetch()` in a `/eval` call
-- Scroll the element into view and wait before reading
-- Look for `data-message-id` or similar attributes to identify elements, then use the site's backend API
-
-### The submit button heuristic
-
-`/type` with `submit: true` tries these selectors in order:
-1. `button[data-testid="send-button"]`
-2. `button[type="submit"]`
-3. `form button:last-of-type`
-
-For sites where these don't match, use `/click` with the correct selector after `/type`.
-
-### Screenshots
-
-`GET /screenshot` returns truncated base64 by default (for JSON readability). Use `GET /screenshot/file` or `GET /screenshot?format=file` to save to a temp file and get the path back.
-
-### Windows encoding
-
-Python scripts that print output from this connector on Windows should add:
-```python
-import sys
-if sys.platform == "win32":
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ```
 
 ## App models
 
-The `apps/` directory contains DOM models for web applications — selectors, interaction patterns, and data extraction recipes that agents have learned about specific sites. This is a progressive knowledge base: models start as skeletons and get refined as agents interact with sites against the live DOM.
+The `apps/` directory contains DOM models for specific websites — CSS selectors, interaction recipes, and data extraction patterns that have been verified against live pages.
 
 ```
 apps/
-  chatgpt.com.json      status: partial   (selectors verified against live DOM)
-  mail.google.com.json   status: skeleton  (best-guess selectors, not yet verified)
+  chatgpt.com.json       Selectors and extraction for ChatGPT
+  mail.google.com.json   Selectors and extraction for Gmail
 ```
 
-### Using app models
+These are living documents. Agents can load them before interacting with a site to avoid re-discovering selectors, and update them when sites change. See `apps/README.md` for the schema.
 
-Before interacting with a site, check for an existing model:
-
-```python
-import json, os
-
-domain = "chatgpt.com"
-model_path = f"C:/code/web/apps/{domain}.json"
-
-if os.path.exists(model_path):
-    with open(model_path) as f:
-        model = json.load(f)
-    # Use model["selectors"], model["actions"], model["extractions"]
-else:
-    # No model — inspect the DOM, build one, save it
-    pass
-```
-
-### Building and maintaining models
-
-Agents should create and update models organically as they work. If a selector fails (site updated its frontend), re-inspect the DOM and update the model file. See `apps/README.md` for the full schema, status levels, and conventions.
-
-## Architecture
+## File structure
 
 ```
-Your agent (any model, any framework, any working directory)
-  |
-  |  HTTP requests to localhost:9223
-  v
-browser.py (:9223)      Single entry point — auto-starts relay + Chrome
-  |                      Stateful HTTP API gateway
-  |  WebSocket           Manages current session/target
-  v
-relay.py (:9222)         Stateless CDP message router
-  |                      Routes commands/responses between clients and extension
-  |  WebSocket
-  v
-extension/               Chrome MV3 extension
-  service-worker.js      Translates CDP -> chrome.debugger API calls
-  keep-alive.js          Prevents MV3 service worker suspension
-  |
-  |  chrome.debugger
-  v
-Chrome                   User's real browser, real profile, real cookies
-```
-
-### Why the relay?
-
-Chrome blocks `--remote-debugging-port` on the default profile. The extension uses `chrome.debugger` instead (an internal Chrome API), but it can only communicate via WebSocket. The relay bridges that WebSocket to a standard CDP endpoint that any tool can connect to.
-
-### Why the HTTP gateway?
-
-WebSocket CDP clients need to manage connection state, message IDs, and session routing. `browser.py` handles all of that and exposes simple REST endpoints. Any agent that can make HTTP calls can control the browser — no WebSocket library needed.
-
-## File inventory
-
-```
-browser.py           Single entry point — auto-starts relay + Chrome, serves HTTP API (:9223)
-relay.py             CDP relay server (port 9222) — started automatically by browser.py
-chrome_cdp.py        Standalone programmatic launcher (optional, for custom integrations)
+browser.py              HTTP API gateway (port 9223) — the main entry point
+relay.py                CDP relay server (port 9222) — started by browser.py
+chrome_cdp.py           Standalone relay launcher (for custom integrations)
 extension/
-  manifest.json      MV3 manifest (permissions: debugger, tabs)
-  service-worker.js  CDP command handler via chrome.debugger
-  keep-alive.js      Content script preventing MV3 service worker suspension
-  popup.html         Extension popup UI
-  popup.js           Popup status display
+  manifest.json         Chrome MV3 extension manifest
+  service-worker.js     CDP command handler via chrome.debugger
+  keep-alive.js         Prevents MV3 service worker suspension
+  popup.html/js         Extension popup showing connection status
 apps/
-  README.md          App model schema and conventions
-  chatgpt.com.json   ChatGPT DOM model (partial — selectors verified)
-  mail.google.com.json  Gmail DOM model (partial — selectors verified)
+  chatgpt.com.json      ChatGPT DOM model
+  mail.google.com.json  Gmail DOM model
+  README.md             App model schema and conventions
 ```
+
+## License
+
+MIT
