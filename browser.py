@@ -184,10 +184,37 @@ class BrowserClient:
         self.ws = None
         self.cmd_id = 1
         self.pending = {}  # cmd_id -> Future
-        self.session_id = None  # current attached session
-        self.target_id = None  # current attached tab
+        self.sessions = {}  # session_id -> target_id (multi-agent)
+        self._default_session = None  # most recently created session
         self._event_log = []  # last N events for debugging
         self._reader_task = None
+
+    def register_session(self, session_id, target_id):
+        """Track a new session. Makes it the default."""
+        self.sessions[session_id] = target_id
+        self._default_session = session_id
+
+    def unregister_session(self, session_id):
+        """Remove a session. Promotes next session to default if needed."""
+        self.sessions.pop(session_id, None)
+        if self._default_session == session_id:
+            self._default_session = next(iter(self.sessions), None)
+
+    def get_target_id(self, session_id):
+        """Look up the target_id for a session."""
+        return self.sessions.get(session_id)
+
+    @property
+    def session_id(self):
+        """Backwards-compat: return default session."""
+        return self._default_session
+
+    @property
+    def target_id(self):
+        """Backwards-compat: return default session's target."""
+        if self._default_session:
+            return self.sessions.get(self._default_session)
+        return None
 
     async def connect(self):
         """Connect to the relay WebSocket."""
@@ -209,17 +236,24 @@ class BrowserClient:
                     self._event_log.append(data)
                     if len(self._event_log) > 100:
                         self._event_log = self._event_log[-50:]
+                    # Auto-cleanup destroyed tabs
+                    if data.get("method") == "Target.targetDestroyed":
+                        destroyed_tid = data.get("params", {}).get("targetId")
+                        if destroyed_tid:
+                            for sid, tid in list(self.sessions.items()):
+                                if tid == destroyed_tid:
+                                    self.unregister_session(sid)
+                                    log.info("Auto-unregistered session %s (tab %s destroyed)", sid, destroyed_tid)
             elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSED):
                 break
         log.warning("WebSocket read loop ended")
 
     async def cdp(self, method, params=None, session_id=None):
-        """Send a CDP command and wait for the response."""
+        """Send a CDP command and wait for the response.
+        Pass session_id=<str> for tab commands, session_id=False for browser-level."""
         msg = {"id": self.cmd_id, "method": method, "params": params or {}}
-        if session_id:
+        if session_id and session_id is not False:
             msg["sessionId"] = session_id
-        elif self.session_id and session_id is not False:
-            msg["sessionId"] = self.session_id
 
         future = asyncio.get_event_loop().create_future()
         self.pending[self.cmd_id] = future
@@ -233,14 +267,13 @@ class BrowserClient:
         return result
 
     async def evaluate(self, js, session_id=None):
-        """Evaluate JavaScript in the current session."""
-        sid = session_id or self.session_id
-        if not sid:
+        """Evaluate JavaScript in a specific session."""
+        if not session_id:
             return {"error": "No session attached. Use /attach first."}
         resp = await self.cdp(
             "Runtime.evaluate",
             {"expression": js, "awaitPromise": True, "returnByValue": True},
-            session_id=sid,
+            session_id=session_id,
         )
         result = resp.get("result", {}).get("result", {})
         if "error" in resp:
@@ -267,34 +300,71 @@ def build_app(client: BrowserClient):
         }
     })()"""
 
-    async def inject_marker():
-        """Inject 🔴 tab marker. Best-effort, ignores errors."""
-        if client.session_id:
+    REMOVE_MARKER_JS = """(function() {
+        var M = "\\uD83D\\uDD34 ";
+        if (window.__agentMarkerObserver) {
+            window.__agentMarkerObserver.disconnect();
+            delete window.__agentMarkerObserver;
+        }
+        if (document.title.startsWith(M)) document.title = document.title.slice(M.length);
+    })()"""
+
+    def resolve_session(request, body=None):
+        """Extract session_id from request body or query param.
+        Returns (session_id, error_response_or_None)."""
+        sid = None
+        if body and isinstance(body, dict):
+            sid = body.get("session") or body.get("session_id")
+        if not sid:
+            sid = request.query.get("session")
+        if not sid:
+            sid = client._default_session
+        if not sid:
+            return None, web.json_response(
+                {"error": "No session. Use /attach or /navigate first.",
+                 "sessions": list(client.sessions.keys())},
+                status=400,
+            )
+        if sid not in client.sessions:
+            return None, web.json_response(
+                {"error": f"Unknown session: {sid}",
+                 "sessions": list(client.sessions.keys())},
+                status=400,
+            )
+        return sid, None
+
+    async def inject_marker(session_id):
+        """Inject 🔴 tab marker into a specific session. Best-effort."""
+        if session_id and session_id in client.sessions:
             try:
-                await client.evaluate(MARKER_JS)
+                await client.evaluate(MARKER_JS, session_id=session_id)
             except Exception:
                 pass
 
-    async def _inject_marker_after_load():
-        """Wait for page to reach readyState=complete, then inject marker."""
+    async def _inject_marker_after_load(session_id):
+        """Wait for page to reach readyState=complete, then inject marker.
+        session_id is captured at call time — won't drift if default changes."""
         try:
             for _ in range(30):
                 await asyncio.sleep(1)
-                if not client.session_id:
+                if session_id not in client.sessions:
                     return
-                r = await client.evaluate("document.readyState")
+                r = await client.evaluate("document.readyState", session_id=session_id)
                 if r.get("value") in ("complete", "interactive"):
                     break
-            await inject_marker()
+            await inject_marker(session_id)
         except Exception:
             pass
 
     async def handle_status(request):
-        """GET /status — connection status."""
+        """GET /status — connection status and active sessions."""
         return web.json_response({
             "connected": client.ws is not None and not client.ws.closed,
-            "session_id": client.session_id,
-            "target_id": client.target_id,
+            "sessions": {sid: tid for sid, tid in client.sessions.items()},
+            "default_session": client._default_session,
+            # Backwards compat
+            "session_id": client._default_session,
+            "target_id": client.get_target_id(client._default_session),
         })
 
     async def handle_tabs(request):
@@ -308,33 +378,38 @@ def build_app(client: BrowserClient):
         ])
 
     async def handle_navigate(request):
-        """POST /navigate {"url": "..."} — open a new tab or navigate current."""
+        """POST /navigate {"url": "...", "session?": "..."} — open or navigate a tab."""
         body = await request.json()
         url = body.get("url", "about:blank")
 
-        if body.get("new_tab", True) or not client.session_id:
-            # Create new tab
+        # Check if caller wants to navigate an existing session's tab
+        sid_hint = body.get("session") or body.get("session_id")
+        existing_session = sid_hint and sid_hint in client.sessions
+
+        if body.get("new_tab", True) and not existing_session:
+            # Create new tab + attach
             resp = await client.cdp("Target.createTarget", {"url": url}, session_id=False)
             target_id = resp.get("result", {}).get("targetId")
             if not target_id:
                 return web.json_response({"error": "Failed to create tab", "detail": resp}, status=500)
 
-            # Auto-attach
             resp = await client.cdp(
                 "Target.attachToTarget",
                 {"targetId": target_id, "flatten": True},
                 session_id=False,
             )
             sid = resp.get("result", {}).get("sessionId")
-            client.session_id = sid
-            client.target_id = target_id
-            # Wait briefly for page load, then inject marker
-            asyncio.ensure_future(_inject_marker_after_load())
+            client.register_session(sid, target_id)
+            asyncio.ensure_future(_inject_marker_after_load(sid))
             return web.json_response({"target_id": target_id, "session_id": sid, "url": url})
         else:
             # Navigate existing tab
-            resp = await client.cdp("Page.navigate", {"url": url})
-            return web.json_response({"result": resp.get("result", {})})
+            sid = sid_hint if existing_session else client._default_session
+            if not sid or sid not in client.sessions:
+                return web.json_response({"error": "No session to navigate"}, status=400)
+            resp = await client.cdp("Page.navigate", {"url": url}, session_id=sid)
+            asyncio.ensure_future(_inject_marker_after_load(sid))
+            return web.json_response({"result": resp.get("result", {}), "session_id": sid})
 
     async def handle_attach(request):
         """POST /attach {"target_id": "..."} — attach to an existing tab."""
@@ -347,21 +422,26 @@ def build_app(client: BrowserClient):
         )
         sid = resp.get("result", {}).get("sessionId")
         if sid:
-            client.session_id = sid
-            client.target_id = target_id
-            await inject_marker()
+            client.register_session(sid, target_id)
+            await inject_marker(sid)
         return web.json_response({"session_id": sid, "target_id": target_id})
 
     async def handle_eval(request):
-        """POST /eval {"js": "..."} — evaluate JavaScript in current tab."""
+        """POST /eval {"js": "...", "session?": "..."} — evaluate JavaScript."""
         body = await request.json()
+        sid, err = resolve_session(request, body)
+        if err:
+            return err
         js = body.get("js") or body.get("expression", "")
-        result = await client.evaluate(js)
+        result = await client.evaluate(js, session_id=sid)
         return web.json_response(result)
 
     async def handle_click(request):
-        """POST /click {"selector": "..."} — click an element."""
+        """POST /click {"selector": "...", "session?": "..."} — click an element."""
         body = await request.json()
+        sid, err = resolve_session(request, body)
+        if err:
+            return err
         selector = body["selector"]
         js = f"""
             (function() {{
@@ -372,18 +452,21 @@ def build_app(client: BrowserClient):
                 return 'clicked';
             }})()
         """
-        result = await client.evaluate(js)
+        result = await client.evaluate(js, session_id=sid)
         return web.json_response(result)
 
     async def handle_type(request):
-        """POST /type {"selector": "...", "text": "...", "clear?": true, "submit?": true}
+        """POST /type {"selector": "...", "text": "...", "session?": "...", "clear?": true, "submit?": true}
         Type text into an element. Works with plain inputs, React/Vue controlled
         components, and contenteditable elements."""
         body = await request.json()
+        sid, err = resolve_session(request, body)
+        if err:
+            return err
         selector = body["selector"]
         text = body["text"]
         submit = body.get("submit", False)
-        clear = body.get("clear", True)  # clear existing value by default
+        clear = body.get("clear", True)
         js = f"""
             (function() {{
                 var el = document.querySelector({json.dumps(selector)});
@@ -394,7 +477,6 @@ def build_app(client: BrowserClient):
 
                 var tag = el.tagName;
                 if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {{
-                    // Use nativeInputValueSetter to bypass React's internal value tracking
                     var proto = tag === 'TEXTAREA'
                         ? Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
                         : Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
@@ -404,19 +486,15 @@ def build_app(client: BrowserClient):
                     }} else {{
                         el.value = newVal;
                     }}
-                    // Fire the full event sequence React/Vue/Angular listen for
                     el.dispatchEvent(new Event('input', {{bubbles: true}}));
                     el.dispatchEvent(new Event('change', {{bubbles: true}}));
                     return JSON.stringify({{value: 'typed', method: 'nativeSetter'}});
 
                 }} else if (el.contentEditable === 'true' || el.getAttribute('contenteditable') !== null) {{
-                    // contenteditable — used by ChatGPT, Notion, etc.
                     if ({json.dumps(clear)}) {{
                         el.innerHTML = '';
                     }}
-                    // Use insertText command which triggers all framework event handlers
                     document.execCommand('insertText', false, {json.dumps(text)});
-                    // Fallback if execCommand didn't work (deprecated in some browsers)
                     if (!el.textContent.includes({json.dumps(text[:20] if len(text) > 20 else text)})) {{
                         el.innerHTML += '<p>' + {json.dumps(text)} + '</p>';
                         el.dispatchEvent(new Event('input', {{bubbles: true}}));
@@ -427,8 +505,7 @@ def build_app(client: BrowserClient):
                 }}
             }})()
         """
-        result = await client.evaluate(js)
-        # Parse the JSON string result
+        result = await client.evaluate(js, session_id=sid)
         val = result.get("value")
         if isinstance(val, str):
             try:
@@ -444,7 +521,6 @@ def build_app(client: BrowserClient):
                         || document.querySelector('button[type="submit"]')
                         || document.querySelector('form button:last-of-type');
                     if (btn && !btn.disabled) { btn.click(); return 'submitted'; }
-                    // Try pressing Enter on the focused element as fallback
                     var active = document.activeElement;
                     if (active) {
                         active.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true}));
@@ -455,16 +531,17 @@ def build_app(client: BrowserClient):
                     return 'no submit button';
                 })()
             """
-            submit_result = await client.evaluate(submit_js)
+            submit_result = await client.evaluate(submit_js, session_id=sid)
             result["submit"] = submit_result.get("value")
 
         return web.json_response(result)
 
     async def handle_screenshot(request):
-        """GET /screenshot — capture screenshot. ?format=file saves to temp file."""
-        if not client.session_id:
-            return web.json_response({"error": "No session attached"}, status=400)
-        resp = await client.cdp("Page.captureScreenshot", {"format": "png"})
+        """GET /screenshot — capture screenshot. ?session=...&format=file"""
+        sid, err = resolve_session(request)
+        if err:
+            return err
+        resp = await client.cdp("Page.captureScreenshot", {"format": "png"}, session_id=sid)
         data = resp.get("result", {}).get("data", "")
         if request.query.get("format") == "file" or request.path == "/screenshot/file":
             import tempfile, os
@@ -475,71 +552,97 @@ def build_app(client: BrowserClient):
         return web.json_response({"data_length": len(data), "data": data[:100] + "..."})
 
     async def handle_text(request):
-        """GET /text — get visible text content of the page."""
-        result = await client.evaluate("document.body.innerText")
+        """GET /text — get visible text content. ?session=..."""
+        sid, err = resolve_session(request)
+        if err:
+            return err
+        result = await client.evaluate("document.body.innerText", session_id=sid)
         return web.json_response(result)
 
     async def handle_url(request):
-        """GET /url — get current page URL."""
-        result = await client.evaluate("window.location.href")
+        """GET /url — get current page URL. ?session=..."""
+        sid, err = resolve_session(request)
+        if err:
+            return err
+        result = await client.evaluate("window.location.href", session_id=sid)
         return web.json_response(result)
 
     async def handle_title(request):
-        """GET /title — get current page title."""
-        result = await client.evaluate("document.title")
+        """GET /title — get current page title. ?session=..."""
+        sid, err = resolve_session(request)
+        if err:
+            return err
+        result = await client.evaluate("document.title", session_id=sid)
         return web.json_response(result)
 
     async def handle_cdp_raw(request):
-        """POST /cdp {"method": "...", "params": {...}} — raw CDP command."""
+        """POST /cdp {"method": "...", "params": {...}, "session?": true|false|"<id>"} — raw CDP."""
         body = await request.json()
         method = body["method"]
         params = body.get("params", {})
         use_session = body.get("session", True)
-        sid = client.session_id if use_session else False
+
+        if use_session is False:
+            sid = False
+        elif isinstance(use_session, str):
+            sid = use_session
+        else:
+            sid, err = resolve_session(request, body)
+            if err:
+                return err
         resp = await client.cdp(method, params, session_id=sid)
         return web.json_response(resp)
 
     async def handle_detach(request):
-        """POST /detach — detach debugger from current tab (keeps tab open)."""
-        if not client.session_id:
-            return web.json_response({"error": "No session attached"}, status=400)
-        sid = client.session_id
-        tid = client.target_id
+        """POST /detach {"session?": "..."} — detach debugger (keeps tab open)."""
+        body = await request.json() if request.content_length else {}
+        sid = body.get("session") or body.get("session_id") or client._default_session
+
+        if not sid or sid not in client.sessions:
+            return web.json_response({"error": "No such session to detach",
+                                       "sessions": list(client.sessions.keys())}, status=400)
+
+        tid = client.sessions[sid]
         # Remove 🔴 marker while we still have a live session
         try:
-            await client.evaluate("""(function() {
-                var M = "\\uD83D\\uDD34 ";
-                if (window.__agentMarkerObserver) {
-                    window.__agentMarkerObserver.disconnect();
-                    delete window.__agentMarkerObserver;
-                }
-                if (document.title.startsWith(M)) document.title = document.title.slice(M.length);
-            })()""")
+            await client.evaluate(REMOVE_MARKER_JS, session_id=sid)
         except Exception:
-            pass  # best-effort
+            pass
         resp = await client.cdp(
             "Target.detachFromTarget",
             {"sessionId": sid},
             session_id=False,
         )
-        client.session_id = None
-        client.target_id = None
+        client.unregister_session(sid)
         return web.json_response({"detached": tid, "session_id": sid})
 
     async def handle_close(request):
-        """POST /close {"target_id": "..."} — close a tab."""
+        """POST /close {"target_id?": "...", "session?": "..."} — close a tab."""
         body = await request.json()
-        tid = body.get("target_id", client.target_id)
+        sid = body.get("session") or body.get("session_id")
+        tid = body.get("target_id")
+
+        if sid and sid in client.sessions:
+            tid = client.sessions[sid]
+        elif not tid:
+            if client._default_session:
+                tid = client.sessions.get(client._default_session)
+        if not tid:
+            return web.json_response({"error": "No target to close"}, status=400)
+
         resp = await client.cdp("Target.closeTarget", {"targetId": tid}, session_id=False)
-        if tid == client.target_id:
-            client.session_id = None
-            client.target_id = None
+        # Clean up all sessions pointing to this target
+        for s, t in list(client.sessions.items()):
+            if t == tid:
+                client.unregister_session(s)
         return web.json_response(resp.get("result", {}))
 
     async def handle_observe(request):
-        """POST /observe — inject MutationObserver into current page for DOM awareness."""
-        if not client.session_id:
-            return web.json_response({"error": "No session attached"}, status=400)
+        """POST /observe {"session?": "..."} — inject MutationObserver for DOM awareness."""
+        body = await request.json() if request.content_length else {}
+        sid, err = resolve_session(request, body)
+        if err:
+            return err
         observer_js = """
         (function() {
             if (window.__agentObserver) {
@@ -555,33 +658,24 @@ def build_app(client: BrowserClient):
                 var aria = el.getAttribute ? (el.getAttribute('aria-label') || '') : '';
                 var txt = (el.textContent || '').trim().substring(0, 150);
 
-                // Dialogs and modals (ARIA roles + HTML5 dialog)
                 if (role === 'dialog' || role === 'alertdialog' || tag === 'dialog')
                     return {type: 'dialog', tag: tag, role: role, text: txt};
-                // Class-based popups, modals, toasts, overlays, banners
                 if (cls.match(/modal|popup|overlay|toast|snackbar|banner|notification|drawer|dropdown-menu|lightbox/i))
                     return {type: 'overlay', tag: tag, class: cls.substring(0,100), text: txt};
-                // ARIA live regions (screen reader announcements, status updates)
                 if (el.getAttribute && (el.getAttribute('aria-live') || el.getAttribute('role') === 'status' || el.getAttribute('role') === 'alert'))
                     return {type: 'live-region', role: role || el.getAttribute('aria-live'), text: txt};
-                // Forms that appear dynamically (login, signup, search)
                 if (tag === 'form')
                     return {type: 'form', action: (el.action || '').substring(0,120), text: txt.substring(0,80)};
-                // Iframes (embedded content, ads, auth flows)
                 if (tag === 'iframe')
                     return {type: 'iframe', src: (el.src || '').substring(0, 150)};
-                // Video/audio elements
                 if (tag === 'video' || tag === 'audio')
                     return {type: 'media', tag: tag, src: (el.src || el.currentSrc || '').substring(0,120)};
-                // Images (dynamically loaded content, generated images, thumbnails)
                 if (tag === 'img' && el.src && !el.src.startsWith('data:image/svg'))
                     return {type: 'image', src: el.src.substring(0,200), alt: (el.alt || '').substring(0,100),
                             w: el.naturalWidth || el.width || 0, h: el.naturalHeight || el.height || 0};
-                // Canvas elements (charts, drawings, generated graphics)
                 if (tag === 'canvas')
                     return {type: 'canvas', w: el.width, h: el.height,
                             label: aria || (el.id ? '#'+el.id : '')};
-                // SVG (icons, diagrams, vector graphics) — only substantial ones
                 if (tag === 'svg' && (el.clientWidth > 48 || el.clientHeight > 48))
                     return {type: 'svg', w: el.clientWidth, h: el.clientHeight,
                             label: aria || ''};
@@ -639,13 +733,14 @@ def build_app(client: BrowserClient):
             return 'observer_started';
         })()
         """
-        result = await client.evaluate(observer_js)
+        result = await client.evaluate(observer_js, session_id=sid)
         return web.json_response(result)
 
     async def handle_events(request):
-        """GET /events — drain buffered DOM events from the MutationObserver."""
-        if not client.session_id:
-            return web.json_response({"error": "No session attached"}, status=400)
+        """GET /events — drain buffered DOM events. ?session=..."""
+        sid, err = resolve_session(request)
+        if err:
+            return err
         drain_js = """
         (function() {
             if (!window.__agentEvents) return JSON.stringify({active: false, events: []});
@@ -653,7 +748,7 @@ def build_app(client: BrowserClient):
             return JSON.stringify({active: true, count: evts.length, events: evts});
         })()
         """
-        result = await client.evaluate(drain_js)
+        result = await client.evaluate(drain_js, session_id=sid)
         val = result.get("value")
         if isinstance(val, str):
             try:
@@ -663,15 +758,16 @@ def build_app(client: BrowserClient):
         return web.json_response(result)
 
     async def handle_wait(request):
-        """POST /wait {"selector": "...", "timeout": 5000, "visible?": true}
+        """POST /wait {"selector": "...", "session?": "...", "timeout": 5000, "visible?": true}
         Wait for a CSS selector to appear in the DOM. Polls every 200ms."""
-        if not client.session_id:
-            return web.json_response({"error": "No session attached"}, status=400)
         body = await request.json()
+        sid, err = resolve_session(request, body)
+        if err:
+            return err
         selector = body["selector"]
         timeout_ms = body.get("timeout", 5000)
         check_visible = body.get("visible", False)
-        interval = 0.2  # poll every 200ms
+        interval = 0.2
         elapsed = 0.0
         timeout_s = timeout_ms / 1000.0
 
@@ -690,14 +786,14 @@ def build_app(client: BrowserClient):
                     if (!el) return JSON.stringify({{found: false}});
                     return JSON.stringify({{found: true, tag: el.tagName, text: (el.textContent || '').trim().substring(0, 200)}});
                 }})()"""
-            result = await client.evaluate(js)
+            result = await client.evaluate(js, session_id=sid)
             val = result.get("value")
             if isinstance(val, str):
                 try:
                     parsed = json.loads(val)
                     if parsed.get("found"):
                         if check_visible and not parsed.get("visible"):
-                            pass  # found but not visible yet, keep waiting
+                            pass
                         else:
                             parsed["elapsed_ms"] = int(elapsed * 1000)
                             return web.json_response(parsed)
